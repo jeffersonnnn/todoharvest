@@ -1,0 +1,33 @@
+{
+  "name": "todoharvest",
+  "version": "0.1.0",
+  "description": "Scan a codebase for TODO/FIXME comments and export them as a prioritized, git-blamed markdown checklist.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "todoharvest": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p .",
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "keywords": [
+    "todo",
+    "fixme",
+    "cli",
+    "git-blame",
+    "markdown"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "typescript": "^5.4.0"
+  }
+}
