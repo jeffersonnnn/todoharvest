@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Generated reports
+TODOS.md
+todoharvest-report.*
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Coverage
+coverage/

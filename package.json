@@ -1,33 +1,48 @@
 {
   "name": "todoharvest",
   "version": "0.1.0",
-  "description": "Scan a codebase for TODO/FIXME comments and export them as a prioritized, git-blamed markdown checklist.",
+  "description": "A CLI that scans a codebase for TODO/FIXME comments and exports them as a prioritized, git-blamed markdown checklist.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
     "todoharvest": "dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md"
   ],
   "scripts": {
-    "build": "tsc -p .",
+    "build": "tsc -p tsconfig.json",
     "clean": "rm -rf dist",
-    "typecheck": "tsc --noEmit -p ."
+    "dev": "ts-node src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run clean && npm run build"
   },
   "keywords": [
     "todo",
     "fixme",
     "cli",
     "git-blame",
-    "markdown"
+    "markdown",
+    "checklist",
+    "technical-debt"
   ],
+  "author": "",
   "license": "MIT",
   "engines": {
     "node": ">=18"
   },
+  "dependencies": {
+    "chalk": "^4.1.2",
+    "commander": "^11.1.0",
+    "ignore": "^5.3.0"
+  },
   "devDependencies": {
-    "@types/node": "^20.11.0",
-    "typescript": "^5.4.0"
+    "@types/node": "^20.10.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.3.3",
+    "vitest": "^1.1.0"
   }
 }
