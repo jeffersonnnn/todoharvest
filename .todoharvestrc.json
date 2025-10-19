@@ -1,0 +1,14 @@
+{
+  "tags": ["TODO", "FIXME", "HACK", "XXX"],
+  "exclude": ["node_modules", "dist", ".git", "coverage"],
+  "respectGitignore": true,
+  "staleDays": 90,
+  "failOnStale": false,
+  "format": "markdown",
+  "tagWeights": {
+    "FIXME": 3,
+    "XXX": 3,
+    "HACK": 2,
+    "TODO": 1
+  }
+}
