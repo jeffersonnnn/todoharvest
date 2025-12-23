@@ -1,78 +1,140 @@
-import { DEFAULT_TAGS, ScanOptions, TodoItem } from './types';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import ignore, { Ignore } from 'ignore';
+import type { RawTodo, ScanOptions } from './types';
+import { createTagMatcher, TagMatcher } from './matcher';
 
-/**
- * Comment openers we recognize before a tag. Covers C-style (//, /*, *),
- * shell/Python (#), HTML (<!--), SQL/Lua (--), and Lisp/INI (;).
- */
-const COMMENT_PREFIX = '(?:\\/\\/+|\\/\\*+|#+|<!--|--|;+|\\*)';
+const ALWAYS_IGNORED = ['.git', 'node_modules'];
+const DEFAULT_MAX_FILE_SIZE = 1024 * 1024; // 1 MiB
+const BINARY_SNIFF_BYTES = 8000;
 
-const TRAILING_TERMINATOR = /\s*(?:\*\/|-->)\s*$/;
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/**
- * Build a regular expression that matches a comment containing one of the
- * given tags. Capture groups: 1 = tag, 2 = assignee (optional), 3 = text.
- */
-export function buildTagPattern(tags: readonly string[], caseSensitive = false): RegExp {
-  const cleaned = tags.map((t) => t.trim()).filter((t) => t.length > 0);
-  if (cleaned.length === 0) {
-    throw new Error('At least one tag must be provided');
+async function readGitignore(root: string): Promise<string> {
+  try {
+    return await fs.readFile(path.join(root, '.gitignore'), 'utf8');
+  } catch {
+    return '';
   }
-  const alternation = cleaned.map(escapeRegExp).join('|');
-  const source =
-    COMMENT_PREFIX +
-    '\\s*(' +
-    alternation +
-    ')\\b(?:\\(([^)]*)\\))?\\s*[:\\-]?\\s*(.*)$';
-  return new RegExp(source, caseSensitive ? '' : 'i');
 }
 
-function canonicalTag(matched: string, tags: readonly string[], caseSensitive: boolean): string {
-  if (caseSensitive) {
-    return matched;
+async function buildIgnore(root: string, extra: readonly string[] = []): Promise<Ignore> {
+  const ig = ignore().add(ALWAYS_IGNORED);
+  const gitignore = await readGitignore(root);
+  if (gitignore) {
+    ig.add(gitignore);
   }
-  const upper = matched.toUpperCase();
-  return tags.find((t) => t.toUpperCase() === upper) ?? upper;
+  if (extra.length > 0) {
+    ig.add([...extra]);
+  }
+  return ig;
 }
 
-/**
- * Scan the text content of a single file and return every tagged comment.
- * At most one item is reported per line.
- */
-export function scanContent(content: string, file: string, options: ScanOptions = {}): TodoItem[] {
-  const tags = options.tags && options.tags.length > 0 ? options.tags : DEFAULT_TAGS;
-  const caseSensitive = options.caseSensitive ?? false;
-  const pattern = buildTagPattern(tags, caseSensitive);
-  const items: TodoItem[] = [];
+function toPosix(relative: string): string {
+  return relative.split(path.sep).join('/');
+}
 
-  const lines = content.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const lineText = lines[i];
-    const match = pattern.exec(lineText);
-    if (!match) {
-      continue;
+function looksBinary(buffer: Buffer): boolean {
+  const limit = Math.min(buffer.length, BINARY_SNIFF_BYTES);
+  for (let i = 0; i < limit; i++) {
+    if (buffer[i] === 0) {
+      return true;
     }
+  }
+  return false;
+}
 
-    const [, rawTag, rawAssignee, rawText] = match;
-    const tagIndex = lineText.indexOf(rawTag, match.index);
-    const text = (rawText ?? '').replace(TRAILING_TERMINATOR, '').trim();
-    const assignee = rawAssignee?.trim();
+/**
+ * Recursively yields file paths (relative to root, POSIX separators)
+ * that are not excluded by .gitignore or user-supplied patterns.
+ */
+export async function* walkFiles(root: string, ig: Ignore, dir = root): AsyncGenerator<string> {
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
 
-    const item: TodoItem = {
-      tag: canonicalTag(rawTag, tags, caseSensitive),
-      text,
+  for (const entry of entries) {
+    const absolute = path.join(dir, entry.name);
+    const relative = toPosix(path.relative(root, absolute));
+
+    if (entry.isDirectory()) {
+      if (ig.ignores(`${relative}/`)) continue;
+      yield* walkFiles(root, ig, absolute);
+    } else if (entry.isFile()) {
+      if (ig.ignores(relative)) continue;
+      yield relative;
+    }
+  }
+}
+
+/**
+ * Extracts tagged comments from already-loaded file content.
+ * Exposed separately so it can be tested without touching the filesystem.
+ */
+export function scanContent(content: string, file: string, matcher: TagMatcher): RawTodo[] {
+  const results: RawTodo[] = [];
+  const lines = content.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i++) {
+    const match = matcher(lines[i]);
+    if (!match) continue;
+
+    results.push({
       file,
       line: i + 1,
-      column: tagIndex + 1,
-    };
-    if (assignee) {
-      item.assignee = assignee;
-    }
-    items.push(item);
+      column: match.column,
+      tag: match.tag,
+      text: match.text,
+    });
   }
 
-  return items;
+  return results;
+}
+
+async function scanFile(
+  root: string,
+  relative: string,
+  matcher: TagMatcher,
+  maxFileSize: number
+): Promise<RawTodo[]> {
+  const absolute = path.join(root, relative);
+
+  try {
+    const stat = await fs.stat(absolute);
+    if (stat.size === 0 || stat.size > maxFileSize) {
+      return [];
+    }
+
+    const buffer = await fs.readFile(absolute);
+    if (looksBinary(buffer)) {
+      return [];
+    }
+
+    return scanContent(buffer.toString('utf8'), relative, matcher);
+  } catch {
+    // Unreadable files (permissions, races with deletion) are skipped silently.
+    return [];
+  }
+}
+
+/**
+ * Scans the project rooted at options.root for configured tags.
+ * Results are sorted by file path, then line number, for stable output.
+ */
+export async function scanFiles(options: ScanOptions): Promise<RawTodo[]> {
+  const root = path.resolve(options.root);
+  const maxFileSize = options.maxFileSize ?? DEFAULT_MAX_FILE_SIZE;
+  const matcher = createTagMatcher(options.tags);
+  const ig = await buildIgnore(root, options.exclude ?? []);
+
+  const results: RawTodo[] = [];
+  for await (const relative of walkFiles(root, ig)) {
+    const found = await scanFile(root, relative, matcher, maxFileSize);
+    if (found.length > 0) {
+      results.push(...found);
+    }
+  }
+
+  return results.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
 }
