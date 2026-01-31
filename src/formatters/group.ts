@@ -1,27 +1,52 @@
-import type { FormattableEntry, GroupBy } from "./types";
+import type { TodoItem } from '../types';
+import type { FormatOptions } from './types';
 
-export interface EntryGroup<T extends FormattableEntry = FormattableEntry> {
+export type GroupKey = FormatOptions['groupBy'];
+
+export interface ItemGroup {
   key: string;
-  entries: T[];
+  items: TodoItem[];
 }
 
-const PRIORITY_ORDER: readonly string[] = ["critical", "high", "medium", "low"];
+const PRIORITY_ORDER: Record<string, number> = {
+  high: 0,
+  medium: 1,
+  low: 2,
+};
 
-/**
- * Numeric rank for a priority label; lower ranks sort first.
- * Unknown labels sort after all known ones.
- */
-export function priorityRank(priority: string): number {
-  const idx = PRIORITY_ORDER.indexOf(priority.toLowerCase());
-  return idx === -1 ? PRIORITY_ORDER.length : idx;
+const UNKNOWN_AUTHOR = 'Unknown author';
+
+function keyFor(item: TodoItem, by: GroupKey): string {
+  switch (by) {
+    case 'tag':
+      return item.tag.toUpperCase();
+    case 'priority':
+      return item.priority;
+    case 'author':
+      return item.blame?.author ?? UNKNOWN_AUTHOR;
+    case 'file':
+    default:
+      return item.file;
+  }
+}
+
+function compareGroupKeys(a: string, b: string, by: GroupKey): number {
+  if (by === 'priority') {
+    return (PRIORITY_ORDER[a] ?? 99) - (PRIORITY_ORDER[b] ?? 99);
+  }
+  if (by === 'author') {
+    if (a === UNKNOWN_AUTHOR) return 1;
+    if (b === UNKNOWN_AUTHOR) return -1;
+  }
+  return a.localeCompare(b);
 }
 
 /**
- * Default ordering inside a group: priority first, then stale items,
- * then file path and line number for stable output.
+ * Orders items inside a group: highest priority first, then stale items,
+ * then by file and line so output is stable between runs.
  */
-export function compareEntries(a: FormattableEntry, b: FormattableEntry): number {
-  const byPriority = priorityRank(a.priority) - priorityRank(b.priority);
+export function compareItems(a: TodoItem, b: TodoItem): number {
+  const byPriority = (PRIORITY_ORDER[a.priority] ?? 99) - (PRIORITY_ORDER[b.priority] ?? 99);
   if (byPriority !== 0) return byPriority;
 
   const byStale = Number(Boolean(b.stale)) - Number(Boolean(a.stale));
@@ -33,50 +58,23 @@ export function compareEntries(a: FormattableEntry, b: FormattableEntry): number
   return a.line - b.line;
 }
 
-function keyFor(entry: FormattableEntry, groupBy: GroupBy): string {
-  switch (groupBy) {
-    case "file":
-      return entry.file;
-    case "tag":
-      return entry.tag.toUpperCase();
-    case "priority":
-      return entry.priority.toLowerCase();
-    case "author":
-      return entry.author ?? "Unknown";
-    case "none":
-      return "";
-  }
-}
+export function groupItems(items: TodoItem[], by: GroupKey): ItemGroup[] {
+  const buckets = new Map<string, TodoItem[]>();
 
-function compareGroupKeys(a: string, b: string, groupBy: GroupBy): number {
-  if (groupBy === "priority") {
-    return priorityRank(a) - priorityRank(b);
-  }
-  return a.localeCompare(b);
-}
-
-/**
- * Split entries into ordered groups. Entries within each group are
- * sorted with `compareEntries`; groups themselves are sorted by key
- * (priority groups follow severity order rather than alphabetical).
- */
-export function groupEntries<T extends FormattableEntry>(
-  entries: readonly T[],
-  groupBy: GroupBy,
-): EntryGroup<T>[] {
-  const buckets = new Map<string, T[]>();
-
-  for (const entry of entries) {
-    const key = keyFor(entry, groupBy);
+  for (const item of items) {
+    const key = keyFor(item, by);
     const bucket = buckets.get(key);
     if (bucket) {
-      bucket.push(entry);
+      bucket.push(item);
     } else {
-      buckets.set(key, [entry]);
+      buckets.set(key, [item]);
     }
   }
 
   return Array.from(buckets.entries())
-    .sort(([a], [b]) => compareGroupKeys(a, b, groupBy))
-    .map(([key, group]) => ({ key, entries: [...group].sort(compareEntries) }));
+    .sort(([a], [b]) => compareGroupKeys(a, b, by))
+    .map(([key, groupItems]) => ({
+      key,
+      items: [...groupItems].sort(compareItems),
+    }));
 }
