@@ -1,28 +1,27 @@
 import type { Formatter } from './types';
 import { markdownFormatter } from './markdown';
+import { jsonFormatter } from './json';
 
-export type { Formatter, FormatOptions } from './types';
-export { groupItems, compareItems } from './group';
+export * from './types';
 export { markdownFormatter } from './markdown';
+export { jsonFormatter, buildJsonReport, summarize } from './json';
 
-const registry = new Map<string, Formatter>();
+const registry: Record<string, Formatter> = {
+  markdown: markdownFormatter,
+  md: markdownFormatter,
+  json: jsonFormatter,
+};
 
-export function registerFormatter(formatter: Formatter): void {
-  registry.set(formatter.name, formatter);
+export function listFormats(): string[] {
+  return Array.from(new Set(Object.values(registry).map((f) => f.name)));
 }
 
 export function getFormatter(name: string): Formatter {
-  const formatter = registry.get(name.toLowerCase());
+  const formatter = registry[name.toLowerCase()];
   if (!formatter) {
-    const available = listFormatters().join(', ');
-    throw new Error(`Unknown output format "${name}". Available formats: ${available}`);
+    throw new Error(
+      `Unknown output format "${name}". Available formats: ${listFormats().join(', ')}`,
+    );
   }
   return formatter;
 }
-
-export function listFormatters(): string[] {
-  return Array.from(registry.keys()).sort();
-}
-
-registerFormatter(markdownFormatter);
-registry.set('md', markdownFormatter);
