@@ -1,27 +1,28 @@
 import type { Formatter } from './types';
-import { markdownFormatter } from './markdown';
-import { jsonFormatter } from './json';
+import { formatMarkdown } from './markdown';
+import { formatJson } from './json';
+import { formatTable } from './table';
 
-export * from './types';
-export { markdownFormatter } from './markdown';
-export { jsonFormatter, buildJsonReport, summarize } from './json';
+export type OutputFormat = 'markdown' | 'json' | 'table';
 
-const registry: Record<string, Formatter> = {
-  markdown: markdownFormatter,
-  md: markdownFormatter,
-  json: jsonFormatter,
+const formatters: Record<OutputFormat, Formatter> = {
+  markdown: formatMarkdown,
+  json: formatJson,
+  table: formatTable,
 };
 
-export function listFormats(): string[] {
-  return Array.from(new Set(Object.values(registry).map((f) => f.name)));
+export const OUTPUT_FORMATS = Object.keys(formatters) as OutputFormat[];
+
+export function isOutputFormat(value: string): value is OutputFormat {
+  return (OUTPUT_FORMATS as string[]).includes(value);
 }
 
-export function getFormatter(name: string): Formatter {
-  const formatter = registry[name.toLowerCase()];
-  if (!formatter) {
-    throw new Error(
-      `Unknown output format "${name}". Available formats: ${listFormats().join(', ')}`,
-    );
+export function getFormatter(format: string): Formatter {
+  if (!isOutputFormat(format)) {
+    throw new Error(`Unknown output format "${format}". Expected one of: ${OUTPUT_FORMATS.join(', ')}`);
   }
-  return formatter;
+  return formatters[format];
 }
+
+export { formatMarkdown, formatJson, formatTable };
+export type { Formatter, FormatOptions } from './types';
