@@ -1,75 +1,106 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import * as path from 'node:path';
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-const UNCOMMITTED_SHA = /^0{40}$/;
+const UNCOMMITTED_HASH = /^0{40}$/;
+const HEADER_LINE = /^([0-9a-f]{40}) (\d+) (\d+)(?: (\d+))?$/;
+const MAX_BUFFER = 64 * 1024 * 1024;
 
 export interface BlameInfo {
-  sha: string;
+  /** Full commit hash, or all zeros for uncommitted lines. */
+  commit: string;
   author: string;
-  authorEmail: string;
-  date: Date;
-  summary: string;
-  committed: boolean;
+  email: string;
+  /** Author date of the commit, or null when the line is not yet committed. */
+  date: Date | null;
+  uncommitted: boolean;
 }
 
-type LineBlameMap = Map<number, BlameInfo>;
+interface CommitMeta {
+  author: string;
+  email: string;
+  time: number | null;
+}
+
+const UNKNOWN_AUTHOR = "unknown";
+
+function emptyMeta(): CommitMeta {
+  return { author: UNKNOWN_AUTHOR, email: "", time: null };
+}
+
+function stripMail(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("<") && trimmed.endsWith(">")) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
 
 /**
- * Parses the output of `git blame --line-porcelain` into a map keyed by
- * the final (current) line number of each line in the file.
+ * Parse `git blame --porcelain` output into a map keyed by final (1-based)
+ * line number.
+ *
+ * In porcelain mode git only prints the author headers the first time a
+ * commit appears in the output; subsequent lines from the same commit carry
+ * only the hash line. We therefore cache metadata per commit hash and reuse
+ * it for later occurrences.
  */
-export function parseLinePorcelain(output: string): LineBlameMap {
-  const result: LineBlameMap = new Map();
-  const lines = output.split('\n');
+export function parsePorcelain(output: string): Map<number, BlameInfo> {
+  const result = new Map<number, BlameInfo>();
+  const commits = new Map<string, CommitMeta>();
+  const lines = output.split("\n");
 
-  let current: Partial<BlameInfo> & { finalLine?: number } = {};
+  let currentHash: string | null = null;
+  let currentLine = 0;
 
   for (const line of lines) {
-    if (line.startsWith('\t')) {
-      if (current.sha !== undefined && current.finalLine !== undefined) {
-        result.set(current.finalLine, {
-          sha: current.sha,
-          author: current.author ?? 'unknown',
-          authorEmail: current.authorEmail ?? '',
-          date: current.date ?? new Date(0),
-          summary: current.summary ?? '',
-          committed: current.committed ?? false,
-        });
+    if (currentHash === null) {
+      const header = HEADER_LINE.exec(line);
+      if (!header) continue;
+      currentHash = header[1];
+      currentLine = Number(header[3]);
+      if (!commits.has(currentHash)) {
+        commits.set(currentHash, emptyMeta());
       }
-      current = {};
       continue;
     }
 
-    const header = /^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$/.exec(line);
-    if (header) {
-      const sha = header[1];
-      current.sha = sha;
-      current.finalLine = Number(header[2]);
-      current.committed = !UNCOMMITTED_SHA.test(sha);
+    // A tab-prefixed line holds the source content and ends the entry.
+    if (line.startsWith("\t")) {
+      const meta = commits.get(currentHash) ?? emptyMeta();
+      const uncommitted = UNCOMMITTED_HASH.test(currentHash);
+      result.set(currentLine, {
+        commit: currentHash,
+        author: meta.author,
+        email: meta.email,
+        date: uncommitted || meta.time === null ? null : new Date(meta.time * 1000),
+        uncommitted,
+      });
+      currentHash = null;
       continue;
     }
 
-    const spaceIdx = line.indexOf(' ');
-    if (spaceIdx === -1) continue;
-    const key = line.slice(0, spaceIdx);
-    const value = line.slice(spaceIdx + 1);
+    const meta = commits.get(currentHash);
+    if (!meta) continue;
+
+    const spaceIdx = line.indexOf(" ");
+    const key = spaceIdx === -1 ? line : line.slice(0, spaceIdx);
+    const value = spaceIdx === -1 ? "" : line.slice(spaceIdx + 1);
 
     switch (key) {
-      case 'author':
-        current.author = value;
+      case "author":
+        meta.author = value || UNKNOWN_AUTHOR;
         break;
-      case 'author-mail':
-        current.authorEmail = value.replace(/^<|>$/g, '');
+      case "author-mail":
+        meta.email = stripMail(value);
         break;
-      case 'author-time':
-        current.date = new Date(Number(value) * 1000);
+      case "author-time": {
+        const time = Number(value);
+        meta.time = Number.isFinite(time) ? time : null;
         break;
-      case 'summary':
-        current.summary = value;
-        break;
+      }
       default:
         break;
     }
@@ -78,51 +109,37 @@ export function parseLinePorcelain(output: string): LineBlameMap {
   return result;
 }
 
+const fileCache = new Map<string, Promise<Map<number, BlameInfo>>>();
+
 /**
- * Runs git blame against files and caches results so that multiple
- * entries within the same file only trigger a single git invocation.
+ * Run git blame for a file and return blame info for every line.
+ * Results are cached per absolute path for the lifetime of the process.
+ * Returns an empty map if the file is untracked or git is unavailable.
  */
-export class BlameResolver {
-  private readonly cache = new Map<string, Promise<LineBlameMap | null>>();
+export function blameFile(filePath: string): Promise<Map<number, BlameInfo>> {
+  const absolute = path.resolve(filePath);
+  const cached = fileCache.get(absolute);
+  if (cached) return cached;
 
-  constructor(private readonly repoRoot: string) {}
+  const pending = execFileAsync(
+    "git",
+    ["blame", "--porcelain", "--", path.basename(absolute)],
+    { cwd: path.dirname(absolute), maxBuffer: MAX_BUFFER, encoding: "utf8" },
+  )
+    .then(({ stdout }) => parsePorcelain(stdout))
+    .catch(() => new Map<number, BlameInfo>());
 
-  async blameLine(filePath: string, line: number): Promise<BlameInfo | null> {
-    const map = await this.blameFile(filePath);
-    return map?.get(line) ?? null;
-  }
-
-  blameFile(filePath: string): Promise<LineBlameMap | null> {
-    const absolute = path.resolve(this.repoRoot, filePath);
-    let pending = this.cache.get(absolute);
-    if (!pending) {
-      pending = this.runBlame(absolute);
-      this.cache.set(absolute, pending);
-    }
-    return pending;
-  }
-
-  private async runBlame(absolute: string): Promise<LineBlameMap | null> {
-    const relative = path.relative(this.repoRoot, absolute);
-    try {
-      const { stdout } = await execFileAsync(
-        'git',
-        ['blame', '--line-porcelain', '--', relative],
-        { cwd: this.repoRoot, maxBuffer: 64 * 1024 * 1024 },
-      );
-      return parseLinePorcelain(stdout);
-    } catch {
-      // File is untracked, outside a repo, or git is unavailable.
-      return null;
-    }
-  }
+  fileCache.set(absolute, pending);
+  return pending;
 }
 
-export async function findRepoRoot(cwd: string): Promise<string | null> {
-  try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd });
-    return stdout.trim() || null;
-  } catch {
-    return null;
-  }
+/** Look up blame info for a single 1-based line number. */
+export async function blameLine(filePath: string, line: number): Promise<BlameInfo | undefined> {
+  const info = await blameFile(filePath);
+  return info.get(line);
+}
+
+/** Clear the per-file blame cache (mainly useful for tests and watch modes). */
+export function clearBlameCache(): void {
+  fileCache.clear();
 }
