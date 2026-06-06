@@ -1,106 +1,79 @@
-import { execFile } from "node:child_process";
-import path from "node:path";
-import { promisify } from "node:util";
+import * as path from 'node:path';
+import type { BlameInfo, TodoItem } from './types';
+import { getRepoRoot, runGit, UNCOMMITTED_SHA } from './git';
 
-const execFileAsync = promisify(execFile);
-
-const UNCOMMITTED_HASH = /^0{40}$/;
-const HEADER_LINE = /^([0-9a-f]{40}) (\d+) (\d+)(?: (\d+))?$/;
-const MAX_BUFFER = 64 * 1024 * 1024;
-
-export interface BlameInfo {
-  /** Full commit hash, or all zeros for uncommitted lines. */
-  commit: string;
-  author: string;
-  email: string;
-  /** Author date of the commit, or null when the line is not yet committed. */
-  date: Date | null;
-  uncommitted: boolean;
+export interface BlameOptions {
+  /** Working directory used to locate the git repository. */
+  cwd: string;
+  /** Items older than this many days are flagged as stale. */
+  staleDays: number;
+  /** Maximum number of concurrent `git blame` processes. */
+  concurrency?: number;
+  /** Injected clock, mainly for tests. */
+  now?: Date;
 }
 
-interface CommitMeta {
-  author: string;
-  email: string;
-  time: number | null;
-}
+type LineBlame = Map<number, BlameInfo>;
 
-const UNKNOWN_AUTHOR = "unknown";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_CONCURRENCY = 8;
 
-function emptyMeta(): CommitMeta {
-  return { author: UNKNOWN_AUTHOR, email: "", time: null };
-}
-
-function stripMail(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("<") && trimmed.endsWith(">")) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
+const fileCache = new Map<string, Promise<LineBlame>>();
 
 /**
- * Parse `git blame --porcelain` output into a map keyed by final (1-based)
- * line number.
- *
- * In porcelain mode git only prints the author headers the first time a
- * commit appears in the output; subsequent lines from the same commit carry
- * only the hash line. We therefore cache metadata per commit hash and reuse
- * it for later occurrences.
+ * Parse `git blame --line-porcelain` output into a map keyed by the
+ * final (current) line number of each line.
  */
-export function parsePorcelain(output: string): Map<number, BlameInfo> {
-  const result = new Map<number, BlameInfo>();
-  const commits = new Map<string, CommitMeta>();
-  const lines = output.split("\n");
+export function parsePorcelain(output: string): LineBlame {
+  const result: LineBlame = new Map();
+  const lines = output.split('\n');
 
-  let currentHash: string | null = null;
-  let currentLine = 0;
+  let commit = '';
+  let finalLine = 0;
+  let author = '';
+  let email = '';
+  let time = 0;
 
   for (const line of lines) {
-    if (currentHash === null) {
-      const header = HEADER_LINE.exec(line);
-      if (!header) continue;
-      currentHash = header[1];
-      currentLine = Number(header[3]);
-      if (!commits.has(currentHash)) {
-        commits.set(currentHash, emptyMeta());
+    if (line.startsWith('\t')) {
+      // Content line terminates the header block for this source line.
+      if (finalLine > 0) {
+        result.set(finalLine, {
+          author,
+          email,
+          commit,
+          date: new Date(time * 1000),
+        });
       }
+      finalLine = 0;
       continue;
     }
 
-    // A tab-prefixed line holds the source content and ends the entry.
-    if (line.startsWith("\t")) {
-      const meta = commits.get(currentHash) ?? emptyMeta();
-      const uncommitted = UNCOMMITTED_HASH.test(currentHash);
-      result.set(currentLine, {
-        commit: currentHash,
-        author: meta.author,
-        email: meta.email,
-        date: uncommitted || meta.time === null ? null : new Date(meta.time * 1000),
-        uncommitted,
-      });
-      currentHash = null;
+    const header = /^([0-9a-f]{40}) \d+ (\d+)/.exec(line);
+    if (header) {
+      commit = header[1];
+      finalLine = Number(header[2]);
+      author = '';
+      email = '';
+      time = 0;
       continue;
     }
 
-    const meta = commits.get(currentHash);
-    if (!meta) continue;
-
-    const spaceIdx = line.indexOf(" ");
-    const key = spaceIdx === -1 ? line : line.slice(0, spaceIdx);
-    const value = spaceIdx === -1 ? "" : line.slice(spaceIdx + 1);
+    const space = line.indexOf(' ');
+    if (space === -1) continue;
+    const key = line.slice(0, space);
+    const value = line.slice(space + 1);
 
     switch (key) {
-      case "author":
-        meta.author = value || UNKNOWN_AUTHOR;
+      case 'author':
+        author = value;
         break;
-      case "author-mail":
-        meta.email = stripMail(value);
+      case 'author-mail':
+        email = value.replace(/^<|>$/g, '');
         break;
-      case "author-time": {
-        const time = Number(value);
-        meta.time = Number.isFinite(time) ? time : null;
+      case 'author-time':
+        time = Number(value) || 0;
         break;
-      }
       default:
         break;
     }
@@ -109,37 +82,89 @@ export function parsePorcelain(output: string): Map<number, BlameInfo> {
   return result;
 }
 
-const fileCache = new Map<string, Promise<Map<number, BlameInfo>>>();
+async function blameFileUncached(absFile: string, root: string): Promise<LineBlame> {
+  const relative = path.relative(root, absFile);
+  const result = await runGit(['blame', '--line-porcelain', '--', relative], root);
+  if (result.code !== 0) {
+    // Untracked or unreadable file: no blame info available.
+    return new Map();
+  }
+  return parsePorcelain(result.stdout);
+}
 
-/**
- * Run git blame for a file and return blame info for every line.
- * Results are cached per absolute path for the lifetime of the process.
- * Returns an empty map if the file is untracked or git is unavailable.
- */
-export function blameFile(filePath: string): Promise<Map<number, BlameInfo>> {
-  const absolute = path.resolve(filePath);
-  const cached = fileCache.get(absolute);
-  if (cached) return cached;
-
-  const pending = execFileAsync(
-    "git",
-    ["blame", "--porcelain", "--", path.basename(absolute)],
-    { cwd: path.dirname(absolute), maxBuffer: MAX_BUFFER, encoding: "utf8" },
-  )
-    .then(({ stdout }) => parsePorcelain(stdout))
-    .catch(() => new Map<number, BlameInfo>());
-
-  fileCache.set(absolute, pending);
+function blameFile(absFile: string, root: string): Promise<LineBlame> {
+  let pending = fileCache.get(absFile);
+  if (!pending) {
+    pending = blameFileUncached(absFile, root);
+    fileCache.set(absFile, pending);
+  }
   return pending;
 }
 
-/** Look up blame info for a single 1-based line number. */
-export async function blameLine(filePath: string, line: number): Promise<BlameInfo | undefined> {
-  const info = await blameFile(filePath);
-  return info.get(line);
-}
-
-/** Clear the per-file blame cache (mainly useful for tests and watch modes). */
 export function clearBlameCache(): void {
   fileCache.clear();
+}
+
+async function mapWithConcurrency<T, R>(
+  inputs: T[],
+  limit: number,
+  fn: (input: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(inputs.length);
+  let next = 0;
+
+  async function worker(): Promise<void> {
+    while (next < inputs.length) {
+      const index = next++;
+      results[index] = await fn(inputs[index]);
+    }
+  }
+
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, inputs.length)) }, worker);
+  await Promise.all(workers);
+  return results;
+}
+
+export function isUncommitted(info: BlameInfo): boolean {
+  return UNCOMMITTED_SHA.test(info.commit);
+}
+
+export function isStale(info: BlameInfo, staleDays: number, now: Date): boolean {
+  if (staleDays <= 0 || isUncommitted(info)) return false;
+  return now.getTime() - info.date.getTime() > staleDays * DAY_MS;
+}
+
+/**
+ * Attach blame info and stale flags to every item. Each file is blamed
+ * exactly once regardless of how many TODOs it contains.
+ */
+export async function enrichWithBlame(items: TodoItem[], options: BlameOptions): Promise<TodoItem[]> {
+  const root = await getRepoRoot(options.cwd);
+  if (!root) {
+    return items.map((item) => ({ ...item, stale: false }));
+  }
+
+  const now = options.now ?? new Date();
+  const files = Array.from(new Set(items.map((item) => path.resolve(options.cwd, item.file))));
+
+  const blames = await mapWithConcurrency(
+    files,
+    options.concurrency ?? DEFAULT_CONCURRENCY,
+    (file) => blameFile(file, root),
+  );
+  const byFile = new Map<string, LineBlame>();
+  files.forEach((file, i) => byFile.set(file, blames[i]));
+
+  return items.map((item) => {
+    const lineBlame = byFile.get(path.resolve(options.cwd, item.file));
+    const blame = lineBlame?.get(item.line);
+    if (!blame) {
+      return { ...item, stale: false };
+    }
+    return {
+      ...item,
+      blame,
+      stale: isStale(blame, options.staleDays, now),
+    };
+  });
 }
