@@ -1,51 +1,38 @@
 import * as path from 'node:path';
+import { runGit } from './git';
 import type { BlameInfo, TodoItem } from './types';
-import { getRepoRoot, runGit, UNCOMMITTED_SHA } from './git';
 
-export interface BlameOptions {
-  /** Working directory used to locate the git repository. */
-  cwd: string;
-  /** Items older than this many days are flagged as stale. */
-  staleDays: number;
-  /** Maximum number of concurrent `git blame` processes. */
-  concurrency?: number;
-  /** Injected clock, mainly for tests. */
-  now?: Date;
-}
-
-type LineBlame = Map<number, BlameInfo>;
-
-const DAY_MS = 24 * 60 * 60 * 1000;
+const UNCOMMITTED_SHA = /^0{40}$/;
 const DEFAULT_CONCURRENCY = 8;
 
-const fileCache = new Map<string, Promise<LineBlame>>();
+export interface BlameOptions {
+  /** Repository root used as cwd for git. */
+  cwd: string;
+  /** Maximum number of concurrent `git blame` processes. */
+  concurrency?: number;
+}
 
 /**
- * Parse `git blame --line-porcelain` output into a map keyed by the
- * final (current) line number of each line.
+ * Parse `git blame --line-porcelain` output into a map keyed by final line number.
+ * With --line-porcelain every line carries a full header, so no commit cache is needed.
  */
-export function parsePorcelain(output: string): LineBlame {
-  const result: LineBlame = new Map();
+export function parsePorcelain(output: string): Map<number, BlameInfo> {
+  const result = new Map<number, BlameInfo>();
   const lines = output.split('\n');
 
   let commit = '';
   let finalLine = 0;
   let author = '';
-  let email = '';
-  let time = 0;
+  let authorTime = 0;
 
   for (const line of lines) {
     if (line.startsWith('\t')) {
-      // Content line terminates the header block for this source line.
-      if (finalLine > 0) {
-        result.set(finalLine, {
-          author,
-          email,
-          commit,
-          date: new Date(time * 1000),
-        });
-      }
-      finalLine = 0;
+      const uncommitted = UNCOMMITTED_SHA.test(commit);
+      result.set(finalLine, {
+        commit: uncommitted ? null : commit,
+        author: uncommitted ? null : author,
+        date: uncommitted ? null : new Date(authorTime * 1000),
+      });
       continue;
     }
 
@@ -54,117 +41,90 @@ export function parsePorcelain(output: string): LineBlame {
       commit = header[1];
       finalLine = Number(header[2]);
       author = '';
-      email = '';
-      time = 0;
+      authorTime = 0;
       continue;
     }
 
-    const space = line.indexOf(' ');
-    if (space === -1) continue;
-    const key = line.slice(0, space);
-    const value = line.slice(space + 1);
-
-    switch (key) {
-      case 'author':
-        author = value;
-        break;
-      case 'author-mail':
-        email = value.replace(/^<|>$/g, '');
-        break;
-      case 'author-time':
-        time = Number(value) || 0;
-        break;
-      default:
-        break;
+    if (line.startsWith('author ')) {
+      author = line.slice('author '.length);
+    } else if (line.startsWith('author-time ')) {
+      authorTime = Number(line.slice('author-time '.length)) || 0;
     }
   }
 
   return result;
 }
 
-async function blameFileUncached(absFile: string, root: string): Promise<LineBlame> {
-  const relative = path.relative(root, absFile);
-  const result = await runGit(['blame', '--line-porcelain', '--', relative], root);
-  if (result.code !== 0) {
-    // Untracked or unreadable file: no blame info available.
+/** Blame an entire file once and return per-line info. */
+export async function blameFile(
+  file: string,
+  cwd: string,
+): Promise<Map<number, BlameInfo>> {
+  const rel = path.isAbsolute(file) ? path.relative(cwd, file) : file;
+  try {
+    const out = await runGit(['blame', '--line-porcelain', '--', rel], cwd);
+    return parsePorcelain(out);
+  } catch {
+    // Untracked or binary files simply get no blame data.
     return new Map();
   }
-  return parsePorcelain(result.stdout);
-}
-
-function blameFile(absFile: string, root: string): Promise<LineBlame> {
-  let pending = fileCache.get(absFile);
-  if (!pending) {
-    pending = blameFileUncached(absFile, root);
-    fileCache.set(absFile, pending);
-  }
-  return pending;
-}
-
-export function clearBlameCache(): void {
-  fileCache.clear();
 }
 
 async function mapWithConcurrency<T, R>(
-  inputs: T[],
+  items: T[],
   limit: number,
-  fn: (input: T) => Promise<R>,
+  fn: (item: T) => Promise<R>,
 ): Promise<R[]> {
-  const results: R[] = new Array(inputs.length);
+  const results: R[] = new Array(items.length);
   let next = 0;
-
-  async function worker(): Promise<void> {
-    while (next < inputs.length) {
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
       const index = next++;
-      results[index] = await fn(inputs[index]);
+      results[index] = await fn(items[index]);
     }
-  }
-
-  const workers = Array.from({ length: Math.max(1, Math.min(limit, inputs.length)) }, worker);
+  });
   await Promise.all(workers);
   return results;
 }
 
-export function isUncommitted(info: BlameInfo): boolean {
-  return UNCOMMITTED_SHA.test(info.commit);
-}
-
-export function isStale(info: BlameInfo, staleDays: number, now: Date): boolean {
-  if (staleDays <= 0 || isUncommitted(info)) return false;
-  return now.getTime() - info.date.getTime() > staleDays * DAY_MS;
-}
-
 /**
- * Attach blame info and stale flags to every item. Each file is blamed
- * exactly once regardless of how many TODOs it contains.
+ * Attach blame info to every item. Items are grouped by file so each file is
+ * blamed exactly once instead of spawning one git process per TODO.
  */
-export async function enrichWithBlame(items: TodoItem[], options: BlameOptions): Promise<TodoItem[]> {
-  const root = await getRepoRoot(options.cwd);
-  if (!root) {
-    return items.map((item) => ({ ...item, stale: false }));
+export async function enrichWithBlame(
+  items: TodoItem[],
+  options: BlameOptions,
+): Promise<TodoItem[]> {
+  const byFile = new Map<string, TodoItem[]>();
+  for (const item of items) {
+    const bucket = byFile.get(item.file);
+    if (bucket) bucket.push(item);
+    else byFile.set(item.file, [item]);
   }
 
-  const now = options.now ?? new Date();
-  const files = Array.from(new Set(items.map((item) => path.resolve(options.cwd, item.file))));
-
+  const files = [...byFile.keys()];
   const blames = await mapWithConcurrency(
     files,
-    options.concurrency ?? DEFAULT_CONCURRENCY,
-    (file) => blameFile(file, root),
+    Math.max(1, options.concurrency ?? DEFAULT_CONCURRENCY),
+    (file) => blameFile(file, options.cwd),
   );
-  const byFile = new Map<string, LineBlame>();
-  files.forEach((file, i) => byFile.set(file, blames[i]));
 
-  return items.map((item) => {
-    const lineBlame = byFile.get(path.resolve(options.cwd, item.file));
-    const blame = lineBlame?.get(item.line);
-    if (!blame) {
-      return { ...item, stale: false };
-    }
-    return {
-      ...item,
-      blame,
-      stale: isStale(blame, options.staleDays, now),
-    };
-  });
+  const lookup = new Map<string, Map<number, BlameInfo>>();
+  files.forEach((file, i) => lookup.set(file, blames[i]));
+
+  return items.map((item) => ({
+    ...item,
+    blame: lookup.get(item.file)?.get(item.line) ?? null,
+  }));
+}
+
+/** True when the blamed date is older than the given number of days. */
+export function isStale(
+  blame: BlameInfo | null | undefined,
+  thresholdDays: number,
+  now: Date = new Date(),
+): boolean {
+  if (!blame?.date || thresholdDays <= 0) return false;
+  const ageMs = now.getTime() - blame.date.getTime();
+  return ageMs > thresholdDays * 24 * 60 * 60 * 1000;
 }
