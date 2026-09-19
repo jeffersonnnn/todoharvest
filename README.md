@@ -1,111 +1,58 @@
 # todoharvest
 
-A CLI that scans a codebase for TODO/FIXME comments and exports them as a prioritized, git-blamed markdown checklist.
+Scan a codebase for `TODO`/`FIXME` comments and export them as a prioritized, git-blamed checklist.
 
-## Features
+- Recursively scans files for configurable tags (`TODO`, `FIXME`, `HACK`, `XXX`) while respecting `.gitignore`
+- Enriches each entry with author and commit date via `git blame` and flags stale items
+- Outputs a grouped markdown checklist, JSON, or a colored terminal table
+- CI-friendly `--max-count` and `--fail-on-stale` flags
 
-- Recursively scans files for configurable tags (`TODO`, `FIXME`, `HACK`, `XXX`) while respecting `.gitignore`.
-- Adds the author and commit date to each entry via `git blame`, and flags stale items older than a threshold.
-- Outputs a grouped markdown checklist, JSON, or a colored terminal table.
-- Infers priority from tag type and age.
-- Provides CI-friendly `--max-count` and `--fail-on-stale` flags that exit non-zero when limits are exceeded.
-
-## Installation
+## Install
 
 ```sh
 npm install --save-dev todoharvest
-```
-
-Or run it without installing:
-
-```sh
+# or run once
 npx todoharvest
 ```
+
+Requires Node.js 18+ and `git` on your `PATH` for blame information.
 
 ## Usage
 
 ```sh
-todoharvest [path] [options]
+# Print a markdown checklist for the current directory
+todoharvest
+
+# Scan a specific folder and write the result to a file
+todoharvest src --output TODO.md
+
+# Colored table grouped by author
+todoharvest --format table --group-by author
+
+# Fail CI if there are more than 50 items or anything older than 180 days
+todoharvest --max-count 50 --fail-on-stale --stale-days 180
 ```
 
-`path` defaults to the current working directory.
-
-### Options
-
-| Option | Description | Default |
-| --- | --- | --- |
-| `--format <fmt>` | Output format: `markdown`, `json`, or `table`. | `table` |
-| `--output <file>` | Write the report to a file instead of stdout. | stdout |
-| `--tags <list>` | Comma-separated tags to match. | `TODO,FIXME,HACK,XXX` |
-| `--group-by <key>` | Group entries by `file`, `tag`, `author`, or `priority`. | `priority` |
-| `--stale-days <n>` | Age in days after which an entry is considered stale. | `90` |
-| `--no-blame` | Skip `git blame` enrichment for faster scans. | |
-| `--max-count <n>` | Exit with code 1 if more than `n` entries are found. | |
-| `--fail-on-stale` | Exit with code 1 if any entry is stale. | |
-| `--config <file>` | Path to a config file. | `.todoharvestrc.json` |
-| `--help` | Show help. | |
-
-### Examples
-
-Generate a markdown checklist grouped by file:
-
-```sh
-todoharvest --format markdown --group-by file --output TODO.md
-```
-
-List only FIXME and HACK comments in the terminal:
-
-```sh
-todoharvest src --tags FIXME,HACK
-```
-
-Export JSON for further processing:
-
-```sh
-todoharvest --format json | jq '.entries[] | select(.stale)'
-```
-
-## Priority
-
-Priority is inferred from the tag and the entry's age:
-
-- **high**: `FIXME` and `XXX`, plus any stale entry.
-- **medium**: `HACK`.
-- **low**: `TODO`.
-
-You can override tag weights in the config file.
+Run `todoharvest --help` for the full list of flags.
 
 ## Configuration
 
-todoharvest reads `.todoharvestrc.json` from the scan root. Command-line flags take precedence over config values. See [docs/configuration.md](docs/configuration.md) for all available keys.
+Options can be set in a `.todoharvestrc.json` at the project root. Command-line flags always take precedence.
 
-## CI
-
-Use `--max-count` and `--fail-on-stale` to fail a build when TODO debt grows too large or too old:
-
-```sh
-npx todoharvest --max-count 50 --fail-on-stale
+```json
+{
+  "tags": ["TODO", "FIXME", "HACK", "XXX"],
+  "staleDays": 90,
+  "ignore": ["dist/**", "**/*.min.js"]
+}
 ```
 
-### Exit codes
+## Documentation
 
-| Code | Meaning |
-| --- | --- |
-| `0` | No limits exceeded. |
-| `1` | `--max-count` or `--fail-on-stale` limit exceeded. |
-| `2` | Invalid arguments or a runtime error. |
-
-Make sure your CI checkout includes full git history. Shallow clones break blame-based stale detection.
-
-See [docs/ci.md](docs/ci.md) for this caveat and for pipeline examples (GitHub Actions and GitLab CI).
-
-## Development
-
-```sh
-npm install
-npm run build
-node dist/cli.js --help
-```
+- [Configuration](docs/configuration.md) - every option in `.todoharvestrc.json`
+- [Output formats](docs/output-formats.md) - markdown, JSON and table output, grouping, JSON schema
+- [Priority rules](docs/priority.md) - how tag type and age determine priority
+- [Using in CI](docs/ci.md) - exit codes, `--max-count` and `--fail-on-stale`
 
 ## License
 
