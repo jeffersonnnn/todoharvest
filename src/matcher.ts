@@ -1,123 +1,91 @@
 /**
- * Line-level tag matching for TODO/FIXME-style comments.
+ * Tag matching for TODO-style comments.
  *
- * Fixes in this revision:
- *  - The pattern no longer uses the `g` flag. A shared global RegExp keeps
- *    `lastIndex` between calls, so after a hit the next line was searched from
- *    a stale offset and could be silently skipped.
- *  - Tags must stand alone as words: `TODOS`, `mastodon` and `XXXL` no longer
- *    match `TODO` / `XXX`.
- *  - Tag names are regex-escaped, so custom tags like `NOTE+` or `@todo` are
- *    matched literally instead of being interpreted as patterns.
- *  - An empty tag list used to build an empty alternation `()` that matched
- *    every line. It now matches nothing.
- *  - Longer tags are tried first so overlapping tags (e.g. `FIX` and `FIXME`)
- *    resolve to the most specific one.
- *  - Trailing block-comment terminators (`*` + `/`, `-->`) are stripped from
- *    the captured text.
+ * The matcher compiles all configured tags into a single regular expression
+ * once, instead of rebuilding a pattern for every line or file. Tags are
+ * sorted longest-first so that overlapping tags (e.g. "TODO" and "TODOS")
+ * resolve to the most specific match.
  */
 
 export interface TagMatch {
-  /** Tag as written in the configuration (canonical casing). */
+  /** Canonical tag as written in the configuration (e.g. "FIXME"). */
   tag: string;
+  /** Optional owner written as TAG(owner). */
+  owner?: string;
   /** Comment text following the tag, trimmed. */
   text: string;
-  /** Zero-based column where the tag starts. */
+  /** 1-based column where the tag starts. */
   column: number;
-  /** Optional assignee from `TODO(alice): ...` syntax. */
-  assignee?: string;
-}
-
-export interface MatcherOptions {
-  /** Match tags case-sensitively. Defaults to true. */
-  caseSensitive?: boolean;
-  /** Only accept tags that appear after a comment marker. Defaults to true. */
-  requireCommentPrefix?: boolean;
 }
 
 export interface Matcher {
+  readonly tags: readonly string[];
   match(line: string): TagMatch | null;
 }
 
-const COMMENT_PREFIXES = ['//', '#', '/*', '*', '<!--', '--', ';', '%', "'"];
+export interface MatcherOptions {
+  caseSensitive?: boolean;
+}
 
-const WORD_CHAR = 'A-Za-z0-9_';
+const COMMENT_PREFIX = String.raw`(?:\/\/+|#+|\/\*+|\*+|--|;+|<!--|%+)`;
+const TRAILING_CLOSER = /\s*(?:\*\/|-->)\s*$/;
 
-export function escapeRegExp(value: string): string {
+function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function normalizeTags(tags: readonly string[]): string[] {
+export function normalizeTags(tags: readonly string[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const raw of tags) {
     const tag = raw.trim();
-    if (tag.length === 0 || seen.has(tag)) continue;
-    seen.add(tag);
+    if (!tag) continue;
+    const key = tag.toUpperCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
     result.push(tag);
   }
-  // Longest first so `FIXME` wins over `FIX` in the alternation.
-  return result.sort((a, b) => b.length - a.length);
-}
-
-export function buildTagPattern(tags: readonly string[], caseSensitive = true): RegExp | null {
-  const normalized = normalizeTags(tags);
-  if (normalized.length === 0) return null;
-
-  const alternation = normalized.map(escapeRegExp).join('|');
-  const source =
-    `(?<![${WORD_CHAR}])(${alternation})(?![${WORD_CHAR}])` +
-    `(?:\\(([^)]*)\\))?` +
-    `\\s*[:\\-]?\\s*(.*)$`;
-
-  // Intentionally no `g` flag: see module comment.
-  return new RegExp(source, caseSensitive ? '' : 'i');
-}
-
-function hasCommentPrefix(before: string): boolean {
-  const trimmed = before.trimStart();
-  if (trimmed.length === 0) return false;
-  return COMMENT_PREFIXES.some((prefix) => before.includes(prefix));
-}
-
-function cleanText(text: string): string {
-  return text
-    .replace(/\*\/\s*$/, '')
-    .replace(/-->\s*$/, '')
-    .trim();
+  return result;
 }
 
 export function createMatcher(tags: readonly string[], options: MatcherOptions = {}): Matcher {
-  const caseSensitive = options.caseSensitive ?? true;
-  const requireCommentPrefix = options.requireCommentPrefix ?? true;
-  const pattern = buildTagPattern(tags, caseSensitive);
-
-  const canonical = new Map<string, string>();
-  for (const tag of normalizeTags(tags)) {
-    canonical.set(caseSensitive ? tag : tag.toLowerCase(), tag);
+  const normalized = normalizeTags(tags);
+  if (normalized.length === 0) {
+    throw new Error('todoharvest: at least one tag must be configured');
   }
 
-  return {
-    match(line: string): TagMatch | null {
-      if (!pattern) return null;
+  const caseSensitive = options.caseSensitive ?? true;
+  const alternation = [...normalized]
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join('|');
 
+  const pattern = new RegExp(
+    `${COMMENT_PREFIX}\\s*(${alternation})\\b(?:\\(([^)]*)\\))?\\s*[:\\-]?\\s*(.*)$`,
+    caseSensitive ? '' : 'i',
+  );
+
+  const canonical = new Map<string, string>(
+    normalized.map((tag) => [caseSensitive ? tag : tag.toUpperCase(), tag]),
+  );
+
+  return {
+    tags: normalized,
+    match(line: string): TagMatch | null {
       const result = pattern.exec(line);
       if (!result || result.index === undefined) return null;
 
-      const column = result.index;
-      if (requireCommentPrefix && !hasCommentPrefix(line.slice(0, column))) {
-        return null;
-      }
-
-      const rawTag = result[1];
-      const key = caseSensitive ? rawTag : rawTag.toLowerCase();
-      const assignee = result[2]?.trim();
+      const [full, rawTag, rawOwner, rawText] = result;
+      const key = caseSensitive ? rawTag : rawTag.toUpperCase();
+      const tag = canonical.get(key) ?? rawTag;
+      const tagOffset = full.indexOf(rawTag);
+      const owner = rawOwner?.trim();
 
       return {
-        tag: canonical.get(key) ?? rawTag,
-        text: cleanText(result[3] ?? ''),
-        column,
-        ...(assignee ? { assignee } : {}),
+        tag,
+        owner: owner ? owner : undefined,
+        text: (rawText ?? '').replace(TRAILING_CLOSER, '').trim(),
+        column: result.index + tagOffset + 1,
       };
     },
   };

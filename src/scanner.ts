@@ -1,90 +1,45 @@
-import { promises as fs } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
-import ignore, { Ignore } from 'ignore';
-import type { RawTodo, ScanOptions } from './types';
-import { createTagMatcher, TagMatcher } from './matcher';
+import { createMatcher, type Matcher } from './matcher';
+import type { RawTodo } from './types';
 
-const ALWAYS_IGNORED = ['.git', 'node_modules'];
-const DEFAULT_MAX_FILE_SIZE = 1024 * 1024; // 1 MiB
-const BINARY_SNIFF_BYTES = 8000;
-
-async function readGitignore(root: string): Promise<string> {
-  try {
-    return await fs.readFile(path.join(root, '.gitignore'), 'utf8');
-  } catch {
-    return '';
-  }
+export interface ScanOptions {
+  /** Repository root; file paths are resolved relative to it. */
+  root: string;
+  /** Tags to search for, e.g. ["TODO", "FIXME"]. */
+  tags: readonly string[];
+  /** Skip files larger than this many bytes. Defaults to 1 MiB. */
+  maxFileSize?: number;
+  /** Number of files read in parallel. Defaults to 16. */
+  concurrency?: number;
+  caseSensitive?: boolean;
 }
 
-async function buildIgnore(root: string, extra: readonly string[] = []): Promise<Ignore> {
-  const ig = ignore().add(ALWAYS_IGNORED);
-  const gitignore = await readGitignore(root);
-  if (gitignore) {
-    ig.add(gitignore);
-  }
-  if (extra.length > 0) {
-    ig.add([...extra]);
-  }
-  return ig;
-}
-
-function toPosix(relative: string): string {
-  return relative.split(path.sep).join('/');
-}
+const DEFAULT_MAX_FILE_SIZE = 1024 * 1024;
+const DEFAULT_CONCURRENCY = 16;
 
 function looksBinary(buffer: Buffer): boolean {
-  const limit = Math.min(buffer.length, BINARY_SNIFF_BYTES);
-  for (let i = 0; i < limit; i++) {
-    if (buffer[i] === 0) {
-      return true;
-    }
-  }
-  return false;
+  const sample = buffer.subarray(0, Math.min(buffer.length, 8000));
+  return sample.includes(0);
 }
 
 /**
- * Recursively yields file paths (relative to root, POSIX separators)
- * that are not excluded by .gitignore or user-supplied patterns.
+ * Scan already-loaded file content. Pure and synchronous so it can be
+ * unit-tested without touching the filesystem.
  */
-export async function* walkFiles(root: string, ig: Ignore, dir = root): AsyncGenerator<string> {
-  let entries;
-  try {
-    entries = await fs.readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-
-  for (const entry of entries) {
-    const absolute = path.join(dir, entry.name);
-    const relative = toPosix(path.relative(root, absolute));
-
-    if (entry.isDirectory()) {
-      if (ig.ignores(`${relative}/`)) continue;
-      yield* walkFiles(root, ig, absolute);
-    } else if (entry.isFile()) {
-      if (ig.ignores(relative)) continue;
-      yield relative;
-    }
-  }
-}
-
-/**
- * Extracts tagged comments from already-loaded file content.
- * Exposed separately so it can be tested without touching the filesystem.
- */
-export function scanContent(content: string, file: string, matcher: TagMatcher): RawTodo[] {
+export function scanContent(file: string, content: string, matcher: Matcher): RawTodo[] {
   const results: RawTodo[] = [];
   const lines = content.split(/\r?\n/);
 
   for (let i = 0; i < lines.length; i++) {
-    const match = matcher(lines[i]);
+    const match = matcher.match(lines[i]);
     if (!match) continue;
-
     results.push({
       file,
       line: i + 1,
       column: match.column,
       tag: match.tag,
+      owner: match.owner,
       text: match.text,
     });
   }
@@ -94,47 +49,48 @@ export function scanContent(content: string, file: string, matcher: TagMatcher):
 
 async function scanFile(
   root: string,
-  relative: string,
-  matcher: TagMatcher,
-  maxFileSize: number
+  relativePath: string,
+  matcher: Matcher,
+  maxFileSize: number,
 ): Promise<RawTodo[]> {
-  const absolute = path.join(root, relative);
+  const absolute = path.resolve(root, relativePath);
 
   try {
-    const stat = await fs.stat(absolute);
-    if (stat.size === 0 || stat.size > maxFileSize) {
-      return [];
-    }
+    const info = await stat(absolute);
+    if (!info.isFile() || info.size > maxFileSize) return [];
 
-    const buffer = await fs.readFile(absolute);
-    if (looksBinary(buffer)) {
-      return [];
-    }
+    const buffer = await readFile(absolute);
+    if (looksBinary(buffer)) return [];
 
-    return scanContent(buffer.toString('utf8'), relative, matcher);
-  } catch {
-    // Unreadable files (permissions, races with deletion) are skipped silently.
-    return [];
+    return scanContent(relativePath.split(path.sep).join('/'), buffer.toString('utf8'), matcher);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'EACCES' || code === 'EISDIR') return [];
+    throw error;
   }
 }
 
 /**
- * Scans the project rooted at options.root for configured tags.
- * Results are sorted by file path, then line number, for stable output.
+ * Scan a list of files (already filtered for .gitignore by the caller).
+ * The matcher is compiled once and shared across every file.
  */
-export async function scanFiles(options: ScanOptions): Promise<RawTodo[]> {
-  const root = path.resolve(options.root);
+export async function scanFiles(files: readonly string[], options: ScanOptions): Promise<RawTodo[]> {
+  const matcher = createMatcher(options.tags, { caseSensitive: options.caseSensitive });
   const maxFileSize = options.maxFileSize ?? DEFAULT_MAX_FILE_SIZE;
-  const matcher = createTagMatcher(options.tags);
-  const ig = await buildIgnore(root, options.exclude ?? []);
+  const concurrency = Math.max(1, options.concurrency ?? DEFAULT_CONCURRENCY);
 
-  const results: RawTodo[] = [];
-  for await (const relative of walkFiles(root, ig)) {
-    const found = await scanFile(root, relative, matcher, maxFileSize);
-    if (found.length > 0) {
-      results.push(...found);
+  const perFile: RawTodo[][] = new Array(files.length);
+  let next = 0;
+
+  async function worker(): Promise<void> {
+    while (next < files.length) {
+      const index = next++;
+      perFile[index] = await scanFile(options.root, files[index], matcher, maxFileSize);
     }
   }
 
-  return results.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, worker));
+
+  // Preserve input order for deterministic output.
+  return perFile.flat();
 }
