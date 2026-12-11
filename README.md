@@ -1,76 +1,106 @@
 # todoharvest
 
-A CLI that scans a codebase for `TODO` / `FIXME` comments and exports them as a prioritized, git-blamed markdown checklist.
+> Harvest TODO/FIXME comments from your codebase into a prioritized, git-blamed checklist.
+
+`todoharvest` walks your repository, finds tagged comments (`TODO`, `FIXME`, `HACK`, `XXX`, or your own), enriches each one with `git blame` data, and prints them as a grouped markdown checklist, JSON, or a colored terminal table. Tag type and age determine each item's priority.
 
 ## Features
 
-- Recursively scans files for configurable tags (`TODO`, `FIXME`, `HACK`, `XXX`) while respecting `.gitignore`
-- Enriches each entry with author and commit date via `git blame` and flags stale items older than a threshold
-- Outputs a grouped markdown checklist, JSON, or a colored terminal table with priority inferred from tag type and age
-- CI-friendly `--max-count` and `--fail-on-stale` flags that exit non-zero when limits are exceeded
+- **Fast recursive scanning** that respects `.gitignore` and skips binary files.
+- **Configurable tags.** Use the defaults or define your own.
+- **Git blame enrichment.** Each entry includes its author and commit date. Items older than a threshold are flagged as stale.
+- **Three output formats:** `markdown`, `json`, and `table`.
+- **Priority inference** from tag weight and age. See [docs/priority.md](docs/priority.md).
+- **CI-friendly limits** with `--max-count` and `--fail-on-stale`.
 
 ## Installation
 
 ```sh
 npm install --save-dev todoharvest
-```
-
-Or run it once without installing:
-
-```sh
+# or run it without installing
 npx todoharvest
 ```
+
+Requires Node.js 18 or newer. Blame enrichment needs `git` on your `PATH`.
 
 ## Quick start
 
 ```sh
-# Print a colored table of every TODO in the current directory
-todoharvest
+# Colored table in the terminal (default when stdout is a TTY)
+npx todoharvest
 
-# Write a markdown checklist grouped by file
-todoharvest --format markdown > TODO.md
+# Markdown checklist written to a file
+npx todoharvest --format markdown --output TODO.md
 
-# Machine-readable output
-todoharvest --format json
-
-# Fail CI if there are more than 50 items or anything older than 60 days
-todoharvest --max-count 50 --stale-days 60 --fail-on-stale
+# JSON for further processing
+npx todoharvest --format json | jq '.items | length'
 ```
 
-## Common options
+Example markdown output:
 
-| Option              | Description                                          |
-| ------------------- | ---------------------------------------------------- |
-| `--format <fmt>`    | `table` (default), `markdown`, or `json`             |
-| `--tags <list>`     | Comma-separated tags to search for                   |
-| `--stale-days <n>`  | Age in days after which an item is stale (default 90) |
-| `--no-blame`        | Skip `git blame` enrichment                          |
-| `--max-count <n>`   | Exit non-zero if more than `n` items are found       |
-| `--fail-on-stale`   | Exit non-zero if any item is stale                   |
+```md
+## High priority
 
-Run `todoharvest --help` for the full list.
+- [ ] **FIXME** `src/scanner.ts:42` — handle symlink loops _(alice, 214 days ago, stale)_
+
+## Medium priority
+
+- [ ] **TODO** `src/cli.ts:88` — support --since flag _(bob, 12 days ago)_
+```
+
+## Options
+
+| Flag | Description | Default |
+| --- | --- | --- |
+| `-f, --format <fmt>` | `markdown`, `json`, or `table` | `table` (TTY) / `markdown` |
+| `-o, --output <file>` | Write output to a file instead of stdout | — |
+| `-t, --tags <list>` | Comma-separated tags to match | `TODO,FIXME,HACK,XXX` |
+| `--stale-days <n>` | Age in days after which an item is stale | `90` |
+| `--no-blame` | Skip git blame enrichment (faster) | — |
+| `--max-count <n>` | Exit non-zero if more than `n` items are found | — |
+| `--fail-on-stale` | Exit non-zero if any stale item is found | `false` |
+| `--cwd <dir>` | Directory to scan | `.` |
+| `-c, --config <file>` | Path to a config file | `.todoharvestrc.json` |
+| `-h, --help` | Show help | — |
+| `-v, --version` | Show version | — |
 
 ## Configuration
 
-Place a `.todoharvestrc.json` in your project root:
+Put a `.todoharvestrc.json` in your project root. CLI flags override values from this file.
 
 ```json
 {
   "tags": ["TODO", "FIXME", "HACK", "XXX"],
   "staleDays": 90,
-  "exclude": ["dist/**", "vendor/**"]
+  "exclude": ["dist/**", "**/*.min.js"],
+  "format": "markdown"
 }
 ```
 
-Command line flags override values from the config file.
+See [docs/configuration.md](docs/configuration.md) for every option.
+
+## Using in CI
+
+```yaml
+- name: Check TODO budget
+  run: npx todoharvest --max-count 50 --fail-on-stale --format markdown
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success. All limits satisfied. |
+| `1` | A limit (`--max-count` or `--fail-on-stale`) was exceeded. |
+| `2` | Invalid arguments or configuration. |
+
+More recipes are in [docs/ci.md](docs/ci.md).
 
 ## Documentation
 
-- [Configuration](docs/configuration.md) — every config key and its default
-- [Output formats](docs/output-formats.md) — markdown, JSON, and table output
-- [Priority](docs/priority.md) — how tags and age map to priority levels
-- [Git blame and staleness](docs/blame.md) — authorship data, the stale threshold, and shallow clones
-- [CI usage](docs/ci.md) — exit codes and pipeline examples
+- [Configuration](docs/configuration.md)
+- [Output formats](docs/output-formats.md)
+- [Priority rules](docs/priority.md)
+- [Git blame enrichment](docs/blame.md)
+- [CI integration](docs/ci.md)
 
 ## License
 
